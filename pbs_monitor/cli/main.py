@@ -1097,6 +1097,22 @@ Examples:
       action="store_true",
       help="Scan and classify without writing to the database"
    )
+   db_backfill_parser.add_argument(
+      "--system",
+      type=str,
+      default=None,
+      dest="system",
+      help="Machine name to stamp on the system column (e.g. aurora, polaris). "
+           "Defaults to pbs.system from config. If neither is set, the system "
+           "backfill step is skipped."
+   )
+   db_backfill_parser.add_argument(
+      "--overwrite-system",
+      action="store_true",
+      dest="overwrite_system",
+      help="Restamp the system column on ALL rows, not just NULL ones "
+           "(use only to correct a mis-stamped database)"
+   )
 
    # reconcile-history subcommand
    db_reconcile_parser = database_subparsers.add_parser(

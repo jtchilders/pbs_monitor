@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, text, bindparam
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
@@ -84,6 +84,8 @@ class DatabaseMigration:
             # Check jobs-table columns (v1.2 = outcome_class, v1.3 = occupied_seconds)
             if 'jobs' in existing:
                 job_cols = [c['name'] for c in inspector.get_columns('jobs')]
+                if 'system' in job_cols:
+                    return "1.5.0"
                 if 'run_count' in job_cols:
                     return "1.4.0"
                 if 'occupied_seconds' in job_cols:
@@ -148,14 +150,19 @@ class DatabaseMigration:
         if current_version == "1.3.0":
             logger.info("Migrating from v1.3.0 to v1.4.0 (adding run_count column)")
             self.migrate_to_v1_4_run_count()
+            current_version = "1.4.0"
 
-        # Already at latest numbered version (1.4.0), or just migrated to it.
+        # Migration path from 1.4.0 to 1.5.0 (add system column)
+        if current_version == "1.4.0":
+            logger.info("Migrating from v1.4.0 to v1.5.0 (adding system column)")
+            self.migrate_to_v1_5_system()
+            current_version = "1.5.0"
+
         # Always ensure the auxiliary audit table exists, regardless of version.
-        # This is NOT a numbered migration – the table is idempotently ensured
-        # on every migrate_to_latest() call. v1.5 is reserved for another branch.
+        # This is NOT a numbered migration; it is idempotent on every call.
         self.ensure_history_reconciliation_log_table()
 
-        if current_version not in ("1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"):
+        if current_version != "1.5.0":
             logger.warning(f"Unknown schema version: {current_version}")
     
     def migrate_to_v1_1_reservations(self) -> None:
@@ -386,7 +393,6 @@ class DatabaseMigration:
 
     # ------------------------------------------------------------------
     # Auxiliary audit table – idempotently ensured (not a numbered migration)
-    # v1.5 is reserved for the system-column branch; do NOT use it here.
     # ------------------------------------------------------------------
 
     def ensure_history_reconciliation_log_table(self) -> None:
@@ -412,6 +418,163 @@ class DatabaseMigration:
         except Exception as e:
             logger.error(f"Failed to ensure history_reconciliation_log table: {e}")
             raise
+
+    # ------------------------------------------------------------------
+    # v1.5.0 – system column (logical source machine name)
+    # ------------------------------------------------------------------
+
+    def migrate_to_v1_5_system(self) -> None:
+        """Add ``system`` VARCHAR(32) column to the jobs table (v1.5).
+
+        ``system`` holds the logical source-machine name (e.g. ``"aurora"`` /
+        ``"polaris"``) so a shared multi-cluster database can distinguish which
+        machine each job came from. It is stamped at ingest from the
+        ``pbs.system`` config value; ``job_id`` remains the primary key (the
+        FQDN suffix already makes it globally unique), so ``system`` is a fast
+        filter/display dimension rather than part of the key.
+
+        The migration only adds the (nullable) column plus an index. Existing
+        rows are left NULL and populated separately by :meth:`backfill_system`
+        (which stamps a caller-supplied value, since raw PBS data has no
+        ``system`` field). New collections populate it automatically via
+        ``JobConverter.to_database`` when ``pbs.system`` is set.
+
+        **IMPORTANT – DB BACKUP:** alters a potentially large table (~450 k rows
+        on Aurora). On SQLite run ``pbs-monitor database backup`` first; on
+        Postgres use ``pg_dump`` (the CLI backup is SQLite-only).
+
+        The migration is idempotent — safe to run more than once.
+        """
+        logger.info("Migrating to v1.5 – adding system column to jobs table")
+        logger.warning(
+            "v1.5 migration: back up the database before running on production data "
+            "(SQLite: pbs-monitor database backup; Postgres: pg_dump)."
+        )
+
+        try:
+            inspector = inspect(self.db_manager.engine)
+            job_cols = [c['name'] for c in inspector.get_columns('jobs')]
+
+            if 'system' not in job_cols:
+                logger.info("Adding system column to jobs table")
+                with self.db_manager.get_session() as session:
+                    session.execute(text(
+                        "ALTER TABLE jobs ADD COLUMN system VARCHAR(32)"
+                    ))
+                    session.commit()
+                logger.info("system column added successfully")
+            else:
+                logger.info("system column already exists")
+
+            # Index on system for fast per-machine filtering in the shared DB.
+            # Idempotent via IF NOT EXISTS (supported on SQLite and Postgres).
+            try:
+                with self.db_manager.get_session() as session:
+                    session.execute(text(
+                        "CREATE INDEX IF NOT EXISTS ix_jobs_system "
+                        "ON jobs (system)"
+                    ))
+                    session.commit()
+                logger.info("ix_jobs_system index ensured")
+            except Exception as idx_err:  # index is an optimization, not required
+                logger.warning(f"Could not create ix_jobs_system index: {idx_err}")
+
+            logger.info("Migration to v1.5.0 completed successfully")
+
+        except Exception as e:
+            logger.error(f"Failed to migrate to v1.5.0: {str(e)}")
+            raise
+
+    def backfill_system(
+        self, system_value: str, batch_size: int = 5000, dry_run: bool = False,
+        overwrite: bool = False
+    ) -> Dict[str, Any]:
+        """Backfill ``system`` for existing jobs rows with ``system_value``.
+
+        Unlike the other backfills, ``system`` is NOT derivable from
+        ``raw_pbs_data`` — PBS emits no machine name. The value is supplied by
+        the caller (from ``pbs.system`` config), because on a single cluster's
+        DB every existing row demonstrably came from that one machine.
+
+        **IMPORTANT – DB BACKUP:** updates up to ~458 k rows. Back up first
+        (SQLite: ``pbs-monitor database backup``; Postgres: ``pg_dump``).
+
+        Batched (default 5 000 rows/txn) and **idempotent**: by default only
+        rows whose ``system`` is currently NULL are updated, so re-running
+        touches nothing already stamped. Pass ``overwrite=True`` to force every
+        row to ``system_value`` (useful only to correct a mis-stamped DB).
+
+        Args:
+            system_value: Machine name to stamp (e.g. "aurora" / "polaris").
+            batch_size:   Rows per transaction.
+            dry_run:      When True, count but write nothing.
+            overwrite:    When True, restamp ALL rows (not just NULL ones).
+
+        Returns:
+            Dict with keys: ``updated``, ``skipped``, ``errors``, ``dry_run``.
+        """
+        if not system_value or not str(system_value).strip():
+            raise ValueError(
+                "backfill_system requires a non-empty system_value "
+                "(set pbs.system in the config or pass --system)."
+            )
+        system_value = str(system_value).strip()
+
+        logger.info(
+            f"Starting v1.5 backfill: system='{system_value}' "
+            f"(batch_size={batch_size}, dry_run={dry_run}, overwrite={overwrite})"
+        )
+        if dry_run:
+            logger.info("DRY RUN – no rows will be written")
+
+        stats: Dict[str, Any] = {"updated": 0, "skipped": 0, "errors": 0, "dry_run": dry_run}
+
+        # Predicate selecting rows still needing a value.
+        where_clause = "" if overwrite else "WHERE system IS NULL"
+
+        with self.db_manager.get_session() as session:
+            offset = 0
+            while True:
+                rows = session.execute(
+                    text(
+                        "SELECT job_id FROM jobs "
+                        f"{where_clause} "
+                        "ORDER BY job_id "
+                        f"LIMIT {batch_size} OFFSET {offset}"
+                    )
+                ).fetchall()
+
+                if not rows:
+                    break
+
+                if not dry_run:
+                    job_ids = [r[0] for r in rows]
+                    session.execute(
+                        text(
+                            "UPDATE jobs SET system = :sys "
+                            "WHERE job_id IN :ids"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"sys": system_value, "ids": job_ids},
+                    )
+                    session.commit()
+
+                stats["updated"] += len(rows)
+
+                # In a NULL-only run, updated rows drop out of the filter, so the
+                # window naturally advances without incrementing offset. In an
+                # overwrite (or dry) run nothing leaves the window, so page by
+                # offset.
+                if overwrite or dry_run:
+                    offset += len(rows)
+
+                logger.info(
+                    f"system backfill progress: updated={stats['updated']}, "
+                    f"errors={stats['errors']}"
+                )
+
+        logger.info(f"v1.5 system backfill complete: {stats}")
+        return stats
+
 
     # ------------------------------------------------------------------
     # T0 Backfill – populate exit_status + outcome_class for existing rows
@@ -1101,3 +1264,29 @@ def backfill_run_count(
     return migration.backfill_run_count(
         batch_size=batch_size, dry_run=dry_run
     )
+
+
+def backfill_system(
+    system_value: str,
+    batch_size: int = 5000,
+    dry_run: bool = False,
+    overwrite: bool = False,
+    config: Optional[Config] = None,
+) -> Dict[str, Any]:
+    """Run v1.5 backfill: stamp ``system`` on existing jobs rows.
+
+    ``system`` is not derivable from raw PBS data, so ``system_value`` must be
+    supplied (typically from ``pbs.system`` config). Requires the v1.5
+    migration (system column) to have run first.
+
+    **IMPORTANT – DB BACKUP FIRST:** updates up to ~458 k rows. Back up first
+    (SQLite: ``pbs-monitor database backup``; Postgres: ``pg_dump``).
+    """
+    migration = DatabaseMigration(config)
+    return migration.backfill_system(
+        system_value=system_value,
+        batch_size=batch_size,
+        dry_run=dry_run,
+        overwrite=overwrite,
+    )
+

@@ -27,6 +27,14 @@ class PBSConfig:
    
    # Default queue settings
    default_queue: Optional[str] = None
+
+   # Logical system/machine name stamped onto collected rows so a shared
+   # (multi-cluster) database can distinguish which machine a job came from
+   # (e.g. "aurora", "polaris"). Explicit config value — NOT auto-detected
+   # from hostname. Left None on a single-system local DB (rows get NULL,
+   # which is harmless). Set per-cluster in ~/.pbs_monitor.yaml under
+   # `pbs.system` before pointing a daemon at the shared Hermes database.
+   system: Optional[str] = None
    
    # Refresh intervals (seconds)
    job_refresh_interval: int = 30

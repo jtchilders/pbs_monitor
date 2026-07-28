@@ -123,6 +123,15 @@ class Job(Base):
     owner = Column(String(50), index=True)
     project = Column(String(100), index=True, nullable=True)  # From Account_Name
     allocation_type = Column(String(100), index=True, nullable=True)  # From Resource_List.award_category
+
+    # Logical source system / machine name (v1.5), e.g. "aurora" | "polaris".
+    # Stamped at ingest from pbs.system config so a shared multi-cluster
+    # database can distinguish which machine each job came from. Nullable:
+    # rows collected before the column existed (or on a single-system local DB
+    # with no pbs.system set) are NULL. job_id is already globally unique via
+    # its FQDN suffix, so system is a fast filter/display dimension, not part
+    # of the primary key.
+    system = Column(String(32), index=True, nullable=True)
     
     # Current state
     state = Column(SQLEnum(JobState), index=True)

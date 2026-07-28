@@ -28,6 +28,7 @@ from ..database.migrations import (
     backfill_exit_status_and_outcome_class,
     backfill_occupied_seconds,
     backfill_run_count,
+    backfill_system,
 )
 from ..history_reconciliation import HistoryReconciler
 from ..pbs_commands import PBSCommands
@@ -1783,6 +1784,41 @@ class DatabaseCommand(BaseCommand):
       print(f"  Skipped : {rc_result.get('skipped', 0):,}  (no run signal, left NULL)")
       print(f"  Errors  : {rc_result.get('errors', 0):,}")
       print(f"  Dry-run : {rc_result.get('dry_run', dry_run)}")
+
+      # --- system column (v1.5) ---
+      # system is not derivable from raw PBS data; take it from --system or
+      # pbs.system config. If neither is set, skip (single-system local DBs
+      # don't need it).
+      system_value = getattr(args, 'system', None) or getattr(self.config.pbs, 'system', None)
+      overwrite_system = getattr(args, 'overwrite_system', False)
+      if not system_value:
+         print()
+         print("Skipping system backfill: no --system given and pbs.system is unset.")
+         print("  (Set pbs.system in ~/.pbs_monitor.yaml or pass --system <name> "
+               "to stamp the machine name.)")
+         return 0
+
+      print(f"\nRunning system backfill "
+            f"(system='{system_value}', batch_size={batch_size}, "
+            f"dry_run={dry_run}, overwrite={overwrite_system})…")
+      try:
+         sys_result = backfill_system(
+            system_value=system_value,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            overwrite=overwrite_system,
+            config=self.config,
+         )
+      except Exception as e:
+         print(f"system backfill failed: {e}")
+         print("(Did the v1.5 migration run? Try: pbs-monitor database migrate)")
+         return 1
+
+      print()
+      print("system backfill complete:")
+      print(f"  Updated : {sys_result.get('updated', 0):,}")
+      print(f"  Errors  : {sys_result.get('errors', 0):,}")
+      print(f"  Dry-run : {sys_result.get('dry_run', dry_run)}")
       return 0
 
    def _reconcile_history(self, args: argparse.Namespace) -> int:

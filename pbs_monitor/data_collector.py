@@ -108,7 +108,7 @@ class DataCollector:
                "stale). Reinstall/redeploy the package and retry."
             )
          self._repository_factory = RepositoryFactory(config)
-         self._model_converters = ModelConverters()
+         self._model_converters = ModelConverters(system=self.config.pbs.system)
       else:
          self._repository_factory = None
          self._model_converters = None
@@ -829,7 +829,7 @@ class DataCollector:
                   # Create history entry for the final state transition
                   from .database.model_converters import ModelConverters
                   if not hasattr(self, '_model_converters') or self._model_converters is None:
-                     self._model_converters = ModelConverters()
+                     self._model_converters = ModelConverters(system=self.config.pbs.system)
                   
                   # Create a PBSReservation object for history
                   from .models.reservation import PBSReservation

@@ -236,13 +236,13 @@ class TestMigration:
         m.migrate_to_v1_2_outcome_class()  # Should not raise
 
     def test_schema_version_detection(self, initialized_db):
-        """check_schema_version returns 1.4.0 when run_count column is present."""
+        """check_schema_version returns 1.5.0 when system column is present."""
         from pbs_monitor.database.migrations import DatabaseMigration
 
         m = DatabaseMigration(initialized_db)
-        # A fresh DB initialized from current models already has run_count.
+        # A fresh DB initialized from current models already has system.
         version = m.check_schema_version()
-        assert version == "1.4.0"
+        assert version == "1.5.0"
 
 
 class TestBackfill:
@@ -406,50 +406,50 @@ class TestJobConverterOutcomeClass:
     def test_converter_sets_success(self):
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", 0)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "success"
 
     def test_converter_sets_error(self):
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", 1)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "error"
 
     def test_converter_sets_signal_killed(self):
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", 137)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "signal_killed"
 
     def test_converter_sets_walltime_killed(self):
         from pbs_monitor.database.model_converters import JobConverter
         # SIGTERM at exactly 95% of 1-hour walltime
         job = self._make_pbs_job("F", 143, runtime=3420, walltime="01:00:00")
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "walltime_killed"
 
     def test_converter_sets_requeued(self):
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", 271)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "requeued"
 
     def test_converter_sets_could_not_run(self):
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", -20)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "could_not_run"
 
     def test_converter_sets_walltime_killed_on_minus_29(self):
         """-29 (walltime exceeded) -> walltime_killed, not could_not_run."""
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("F", -29)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "walltime_killed"
 
     def test_converter_active_job_returns_unknown(self):
         """Running job gets outcome_class='unknown' (it's still active)."""
         from pbs_monitor.database.model_converters import JobConverter
         job = self._make_pbs_job("R", None)
-        db_job = JobConverter.to_database(job)
+        db_job = JobConverter().to_database(job)
         assert db_job.outcome_class == "unknown"

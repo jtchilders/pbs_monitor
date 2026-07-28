@@ -26,7 +26,7 @@ class TestMigrationV14:
         from sqlalchemy import inspect
         cols = [c["name"] for c in inspect(m.db_manager.engine).get_columns("jobs")]
         assert "run_count" in cols
-        assert m.check_schema_version() == "1.4.0"
+        assert m.check_schema_version() == "1.5.0"
 
     def test_migrate_adds_column_and_idempotent(self, tmp_path):
         db = tmp_path / "v14mig.db"

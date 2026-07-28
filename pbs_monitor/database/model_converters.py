@@ -110,9 +110,15 @@ def _extract_run_count(pbs_job: PBSJob) -> Optional[int]:
 
 class JobConverter:
     """Converter between PBSJob and database Job models"""
-    
-    @staticmethod
-    def to_database(pbs_job: PBSJob) -> Job:
+
+    def __init__(self, system: Optional[str] = None):
+        """Args:
+        system: Logical source-system name (e.g. "aurora"/"polaris") stamped
+            onto every converted Job row. None on a single-system local DB.
+        """
+        self.system = system
+
+    def to_database(self, pbs_job: PBSJob) -> Job:
         """Convert PBSJob to database Job model, computing outcome_class on the fly."""
         # Lazy import to avoid a circular import at module-load time:
         # importing the analytics *package* (analytics/__init__) pulls in the
@@ -132,6 +138,7 @@ class JobConverter:
 
         return Job(
             job_id=pbs_job.job_id,
+            system=self.system,
             job_name=pbs_job.job_name,
             owner=pbs_job.owner,
             state=JobState(pbs_job.state.value),
@@ -521,9 +528,14 @@ class ReservationConverter:
 
 class ModelConverters:
     """Main converter class with all converters"""
-    
-    def __init__(self):
-        self.job = JobConverter()
+
+    def __init__(self, system: Optional[str] = None):
+        """Args:
+        system: Logical source-system name (e.g. "aurora"/"polaris") passed
+            to the JobConverter so every collected job row is stamped with its
+            originating machine. None on a single-system local DB.
+        """
+        self.job = JobConverter(system=system)
         self.queue = QueueConverter()
         self.node = NodeConverter()
         self.reservation = ReservationConverter()
