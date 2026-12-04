@@ -148,6 +148,7 @@ See [docs/](docs/) for detailed documentation:
 - [Quick Start](docs/user/quickstart.md) - Installation, setup, and usage
 - [CLI Reference](docs/user/cli_reference.md) - Full command reference
 - [Database Relocation](docs/user/database_relocation.md) - Moving your database
+- [Agent API](docs/user/agent-api.md) - Authenticated read-only API for management agents
 
 ## License
 

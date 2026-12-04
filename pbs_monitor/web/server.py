@@ -27,6 +27,7 @@ from pbs_monitor.database.models import (
     Job, JobState, Node, NodeSnapshot, SystemSnapshot,
     DataCollectionLog, Reservation, ReservationUtilization,
 )
+from pbs_monitor.web.agent_api import AgentRequestLogMiddleware, build_agent_router
 
 # State character → human-readable label
 STATE_CHAR_LABELS = {
@@ -273,6 +274,8 @@ def create_app(config=None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Logs /agent/v1 requests only; other routes pass straight through.
+    app.add_middleware(AgentRequestLogMiddleware)
 
     # ---- dependency ----
     def get_db():
@@ -295,6 +298,9 @@ def create_app(config=None) -> FastAPI:
                 except Exception:
                     pass
                 raise
+
+    # ---- authenticated read-only agent API (/agent/v1) ----
+    app.include_router(build_agent_router(get_db))
 
     # ---- cached PBS score config (loaded lazily on first request) ----
     _score_config: dict[str, Any] = {}  # {"formula": str|None, "loaded": bool}

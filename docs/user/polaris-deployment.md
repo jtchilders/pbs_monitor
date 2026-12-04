@@ -155,6 +155,8 @@ Run on a different port from production (prod uses 9998):
 python -m pbs_monitor.cli.main web --host 127.0.0.1 --port 9999
 ```
 
+Always bind to `127.0.0.1`: the dashboard routes are unauthenticated. To enable the authenticated agent API (`/agent/v1`), export `PBS_MONITOR_AGENT_API_TOKEN` before starting the server. See [Agent API](agent-api.md).
+
 ---
 
 ## Isolation summary
