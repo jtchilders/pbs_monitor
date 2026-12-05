@@ -78,6 +78,22 @@ CREATE TABLE IF NOT EXISTS ingest.synthetic_records (
     PRIMARY KEY (system, record_key),
     CHECK (record_key LIKE 'syn-' || system || '-%')
 );
+-- Latest observed raw PBS object (qstat/pbsnodes JSON) per (system, kind, key).
+CREATE TABLE IF NOT EXISTS ingest.pbs_objects (
+    system        text NOT NULL,
+    kind          text NOT NULL CHECK (kind IN ('job','queue','node','reservation','server')),
+    object_key    text NOT NULL,
+    observed_at   timestamptz NOT NULL,
+    epoch         bigint NOT NULL,
+    sequence      bigint NOT NULL,
+    collector_id  text NOT NULL,
+    batch_id      uuid NOT NULL,
+    data          jsonb NOT NULL,
+    first_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (system, kind, object_key)
+);
+CREATE INDEX IF NOT EXISTS pbs_objects_updated ON ingest.pbs_objects (system, kind, updated_at);
 """
 
 # Least-privilege grants for the service role (placeholder %(role)s is an
@@ -90,6 +106,7 @@ GRANT SELECT, INSERT ON ingest.receipts TO {role};
 GRANT UPDATE (applied_count) ON ingest.receipts TO {role};
 GRANT USAGE ON SEQUENCE ingest.receipts_receipt_id_seq TO {role};
 GRANT SELECT, INSERT, UPDATE ON ingest.synthetic_records TO {role};
+GRANT SELECT, INSERT, UPDATE ON ingest.pbs_objects TO {role};
 """
 
 _RECEIPT_COLS = ("receipt_id, system, collector_id, batch_id::text, content_sha256, "
@@ -229,7 +246,27 @@ class PgStore:
                         return CommitResult("conflict", {"batch_id": batch.batch_id})
                     receipt_id = row[0]
                     applied = 0
-                    if batch.records:
+                    if batch.records and batch.kind != "synthetic":
+                        rows = [(batch.system, batch.kind, r.key, r.observed_at, batch.epoch,
+                                 batch.sequence, batch.collector_id, batch.batch_id,
+                                 json.dumps(r.data, sort_keys=True, ensure_ascii=False))
+                                for r in batch.records]
+                        returned = self._extras.execute_values(
+                            cur,
+                            "INSERT INTO ingest.pbs_objects AS t (system, kind, object_key, "
+                            "observed_at, epoch, sequence, collector_id, batch_id, data) "
+                            "VALUES %s ON CONFLICT (system, kind, object_key) DO UPDATE SET "
+                            "observed_at=EXCLUDED.observed_at, epoch=EXCLUDED.epoch, "
+                            "sequence=EXCLUDED.sequence, collector_id=EXCLUDED.collector_id, "
+                            "batch_id=EXCLUDED.batch_id, data=EXCLUDED.data, "
+                            "updated_at=clock_timestamp() "
+                            "WHERE (t.observed_at, t.epoch, t.sequence) < "
+                            "(EXCLUDED.observed_at, EXCLUDED.epoch, EXCLUDED.sequence) "
+                            "RETURNING 1",
+                            rows, template="(%s, %s, %s, %s, %s, %s, %s, %s::uuid, %s::jsonb)",
+                            page_size=1000, fetch=True)
+                        applied = len(returned)
+                    elif batch.records:
                         rows = [(batch.system, r.key, r.observed_at, batch.epoch,
                                  batch.sequence, batch.collector_id, batch.batch_id,
                                  json.dumps(r.data, sort_keys=True, ensure_ascii=False))

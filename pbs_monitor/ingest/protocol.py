@@ -22,7 +22,8 @@ Envelope fields (all required, no others allowed)::
     system        "aurora" | "polaris"   (must match the credential's system)
     collector_id  ^[a-z0-9][a-z0-9._-]{0,63}$
     batch_id      canonical lowercase UUID string
-    kind          record family; Phase B accepts only "synthetic"
+    kind          record family: "synthetic" (tests) or a PBS object kind
+                  "job" | "queue" | "node" | "reservation" | "server"
     epoch         int >= 0, collector generation (bump on restart/reset)
     sequence      int >= 0, monotonically increasing within an epoch
     collected_at  UTC timestamp, "YYYY-MM-DDTHH:MM:SS[.ffffff]Z"
@@ -40,7 +41,8 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 PROTOCOL = "pbs-ingest/1"
 SYSTEMS = frozenset({"aurora", "polaris"})
-KINDS = frozenset({"synthetic"})
+PBS_KINDS = frozenset({"job", "queue", "node", "reservation", "server"})
+KINDS = frozenset({"synthetic"}) | PBS_KINDS
 
 DIGEST_HEADER = "X-PBS-Content-SHA256"
 CONTENT_TYPE = "application/json"
@@ -59,6 +61,7 @@ _FIELDS = frozenset({
     "sequence", "collected_at", "complete", "records",
 })
 _RECORD_FIELDS = frozenset({"key", "observed_at", "data"})
+_PBS_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:\[\]-]{0,254}$")
 
 
 class ProtocolError(ValueError):
@@ -147,6 +150,11 @@ def _int_field(obj: Dict[str, Any], field: str) -> int:
 def _key_pattern(kind: str, system: str):
     if kind == "synthetic":
         return re.compile(r"^syn-%s-[A-Za-z0-9._-]{1,200}$" % re.escape(system))
+    if kind in PBS_KINDS:
+        # PBS object identifiers: job IDs (incl. array "123[].server"), node,
+        # queue, reservation and server names. System scoping comes from the
+        # credential, not the key.
+        return _PBS_KEY_RE
     raise ProtocolError("unknown_kind", "unsupported kind %r" % kind)
 
 
