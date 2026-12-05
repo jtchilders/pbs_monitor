@@ -1,0 +1,221 @@
+"""Hermes-side applier: raw ingested PBS objects -> production pbs-monitor tables.
+
+The collector on a login node ships raw ``qstat``/``pbsnodes`` JSON objects into
+``ingest.pbs_objects`` (latest object per ``(system, kind, key)``).  This module
+replays the newest *complete* snapshot through the unmodified production
+``DataCollector.collect_and_persist()`` by substituting a ``PBSCommands`` whose
+``_run_command`` returns JSON rebuilt from the raw store instead of executing
+PBS binaries.  All conversion, job-history, orphan and snapshot logic is
+therefore the same code path the login-node daemon uses.
+
+Completeness rule (no protocol change needed): every collector cycle enqueues
+the ``job`` section first and ``server`` last, and the uploader drains strictly
+in sequence order.  A job snapshot observed at ``L`` is therefore complete once
+a ``server`` receipt for the same system has ``collected_at > L``.
+
+Known gap: the collector does not ship reservations (``pbs_rstat`` has no JSON
+mode), so reservation tables stay empty.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import time
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+from ..pbs_commands import PBSCommands
+
+log = logging.getLogger("pbs_ingest.applier")
+
+# kind -> top-level key PBS uses in its JSON output
+_TOP = {"job": "Jobs", "queue": "Queue", "node": "nodes", "server": "Server"}
+
+
+class RawSnapshot:
+    """One consistent view of the raw store for a single apply cycle."""
+
+    def __init__(self, conn, system: str):
+        self.conn = conn
+        self.system = system
+        self.job_ts: Optional[datetime] = None
+        self._cache: Dict[str, Dict[str, Any]] = {}
+
+    def _q(self, sql: str, args) -> List[tuple]:
+        with self.conn.cursor() as cur:
+            cur.execute(sql, args)
+            return cur.fetchall()
+
+    def ready_job_snapshot(self) -> Optional[datetime]:
+        """Timestamp of the newest job snapshot if it is complete, else None."""
+        row = self._q("SELECT max(observed_at) FROM ingest.pbs_objects "
+                      "WHERE system=%s AND kind='job'", (self.system,))[0]
+        latest = row[0]
+        if latest is None:
+            return None
+        done = self._q("SELECT 1 FROM ingest.receipts WHERE system=%s AND kind='server' "
+                       "AND collected_at > %s LIMIT 1", (self.system, latest))
+        return latest if done else None
+
+    def latest(self, kind: str) -> Dict[str, Any]:
+        if kind not in self._cache:
+            if kind == "job":
+                rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
+                               "WHERE system=%s AND kind='job' AND observed_at=%s "
+                               "AND coalesce(data->>'job_state','') <> 'F'",
+                               (self.system, self.job_ts))
+            else:
+                rows = self._q("SELECT object_key, data FROM ingest.pbs_objects o "
+                               "WHERE system=%s AND kind=%s AND observed_at = "
+                               "(SELECT max(observed_at) FROM ingest.pbs_objects "
+                               " WHERE system=%s AND kind=%s)",
+                               (self.system, kind, self.system, kind))
+            self._cache[kind] = {k: d for k, d in rows}
+        return self._cache[kind]
+
+    def history(self, job_ids: Optional[List[str]]) -> Dict[str, Any]:
+        """``qstat -x`` equivalent: last known object for the given (or all) jobs."""
+        if job_ids:
+            rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
+                           "WHERE system=%s AND kind='job' AND object_key = ANY(%s)",
+                           (self.system, list(job_ids)))
+        else:
+            rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
+                           "WHERE system=%s AND kind='job'", (self.system,))
+        return {k: d for k, d in rows}
+
+
+class RawPBSCommands(PBSCommands):
+    """PBSCommands whose command output comes from a RawSnapshot."""
+
+    def __init__(self, snapshot_provider: Callable[[], RawSnapshot], timeout: int = 30):
+        super().__init__(timeout=timeout, use_sample_data=False)
+        self._snap = snapshot_provider
+
+    def _run_command(self, command: List[str], timeout: Optional[int] = None) -> str:
+        exe = os.path.basename(command[0])
+        args = command[1:]
+        snap = self._snap()
+        if exe == "qstat":
+            if "--version" in args:
+                return "pbs_version = raw-ingest"
+            flags = [a for a in args if a.startswith("-")]
+            ids = [a for a in args if not a.startswith("-") and a not in ("json",)]
+            if "-x" in flags:
+                return json.dumps({"Jobs": snap.history(ids or None)})
+            if "-Q" in flags or "-Qf" in flags:
+                return json.dumps({"Queue": snap.latest("queue")})
+            if "-B" in flags or "-Bf" in flags:
+                return json.dumps({"Server": snap.latest("server")})
+            jobs = snap.latest("job")
+            if ids:
+                jobs = {k: v for k, v in jobs.items() if k in ids}
+            return json.dumps({"Jobs": jobs})
+        if exe == "pbsnodes":
+            nodes = snap.latest("node")
+            names = [a for a in args if not a.startswith("-") and a != "json"]
+            if names:
+                nodes = {k: v for k, v in nodes.items() if k in names}
+            return json.dumps({"nodes": nodes})
+        if exe == "pbs_rstat":
+            return ""  # reservations are not shipped by the collector
+        raise RuntimeError("RawPBSCommands: unsupported command %s" % exe)
+
+
+class Applier:
+    def __init__(self, source_connect: Callable[[], Any], config, system: str):
+        from ..data_collector import DataCollector
+        self.source_connect = source_connect
+        self.system = system
+        self.collector = DataCollector(config, enable_database=True)
+        self._snapshot: Optional[RawSnapshot] = None
+        self.collector.pbs_commands = RawPBSCommands(lambda: self._snapshot,
+                                                     timeout=config.pbs.command_timeout)
+        self.last_applied: Optional[datetime] = None
+
+    def apply_once(self) -> Optional[Dict[str, Any]]:
+        conn = self.source_connect()
+        try:
+            conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            snap = RawSnapshot(conn, self.system)
+            ready = snap.ready_job_snapshot()
+            if ready is None or ready == self.last_applied:
+                conn.rollback()
+                return None
+            snap.job_ts = ready
+            self._snapshot = snap
+            # Force a fresh server read for this cycle (scoring formula/defaults).
+            self.collector._last_server_update = None
+            result = self.collector.collect_and_persist("hermes-applier")
+            self.last_applied = ready
+            result["snapshot_at"] = ready.isoformat()
+            conn.rollback()
+            return result
+        finally:
+            self._snapshot = None
+            conn.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description="Apply raw ingested PBS objects to pbs-monitor tables")
+    p.add_argument("--system", required=True, choices=["aurora", "polaris"])
+    p.add_argument("--source-dsn", default=os.environ.get("PBS_INGEST_SOURCE_DSN", ""),
+                   help="libpq DSN of the raw ingest DB (default: PG* env vars)")
+    p.add_argument("--target-url", default=os.environ.get("PBS_MONITOR_DB_URL"),
+                   help="SQLAlchemy URL of the production DB")
+    p.add_argument("--config", default=None, help="pbs-monitor YAML config")
+    p.add_argument("--poll", type=int, default=60, help="seconds between checks")
+    p.add_argument("--orphan-threshold-minutes", type=int, default=180,
+                   help="raw history arrives hourly; keep above that cadence")
+    p.add_argument("--init-db", action="store_true", help="create schema if missing, then continue")
+    p.add_argument("--once", action="store_true")
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    if not a.target_url:
+        p.error("--target-url or PBS_MONITOR_DB_URL is required")
+
+    import psycopg2
+    from ..config import Config
+    cfg = Config(a.config) if a.config else Config("/nonexistent")
+    cfg.database.url = a.target_url
+    cfg.pbs.system = a.system
+    cfg.database.orphaned_job_threshold_minutes = a.orphan_threshold_minutes
+
+    if a.init_db:
+        from ..database.migrations import DatabaseMigration
+        mig = DatabaseMigration(cfg)
+        mig.db_manager.initialize()
+        from sqlalchemy import inspect
+        if "jobs" in inspect(mig.db_manager.engine).get_table_names():
+            mig.migrate_to_latest()
+        else:
+            mig.create_fresh_database()
+
+    applier = Applier(lambda: psycopg2.connect(a.source_dsn), cfg, a.system)
+    stop = {"flag": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
+    while not stop["flag"]:
+        try:
+            res = applier.apply_once()
+            if res:
+                log.info("applied snapshot %s: %s", res.get("snapshot_at"),
+                         {k: res[k] for k in ("jobs_collected", "completed_jobs_collected",
+                                              "queues_collected", "nodes_collected",
+                                              "duration_seconds") if k in res})
+        except Exception:
+            log.exception("apply cycle failed")
+        if a.once:
+            break
+        for _ in range(a.poll):
+            if stop["flag"]:
+                break
+            time.sleep(1)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
