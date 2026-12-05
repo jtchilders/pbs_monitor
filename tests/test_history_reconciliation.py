@@ -13,7 +13,7 @@ Covers:
   completed-run interval, failure isolation, bounded stop.
 - CLI subcommand: reconcile-history, --dry-run, --batch-size, summaries.
 - history_reconciliation_log table: idempotently ensured, independent of
-  version ladder (schema_version stays 1.4.0 on this branch).
+  version ladder (not a numbered migration).
 - Audit row written on success and failure; audit failure is best-effort.
 
 Schema version note: history_reconciliation_log is NOT a numbered migration
@@ -952,12 +952,12 @@ class TestAuditTableEnsured:
         inspector = sa_inspect(dm.db_manager.engine)
         assert "history_reconciliation_log" in inspector.get_table_names()
 
-    def test_schema_version_stays_140(self, initialized_db):
-        """Version stays 1.4.0 — history_reconciliation_log is not a numbered migration."""
+    def test_schema_version_is_latest(self, initialized_db):
+        """history_reconciliation_log is not a numbered migration; version is the latest (1.5.0)."""
         from pbs_monitor.database.migrations import DatabaseMigration
 
         dm = DatabaseMigration(initialized_db)
-        assert dm.check_schema_version() == "1.4.0"
+        assert dm.check_schema_version() == "1.5.0"
 
     def test_table_has_required_columns(self, initialized_db):
         from pbs_monitor.database.migrations import DatabaseMigration
@@ -993,14 +993,14 @@ class TestAuditTableEnsured:
         dm.ensure_history_reconciliation_log_table()
         dm.ensure_history_reconciliation_log_table()
 
-    def test_v14_db_gets_table_without_version_change(self, temp_db_config):
-        """A v1.4-shaped DB gets the table but stays at 1.4.0."""
+    def test_fresh_db_gets_table_at_latest_version(self, temp_db_config):
+        """A fresh DB gets the table and is at the latest version (1.5.0)."""
         from pbs_monitor.database.migrations import DatabaseMigration
         from sqlalchemy import inspect as sa_inspect
 
         dm = DatabaseMigration(temp_db_config)
         dm.migrate_to_latest()  # fresh DB → all tables including hrlog
-        assert dm.check_schema_version() == "1.4.0"
+        assert dm.check_schema_version() == "1.5.0"
         inspector = sa_inspect(dm.db_manager.engine)
         assert "history_reconciliation_log" in inspector.get_table_names()
 
