@@ -13,6 +13,17 @@ the ``job`` section first and ``server`` last, and the uploader drains strictly
 in sequence order.  A job snapshot observed at ``L`` is therefore complete once
 a ``server`` receipt for the same system has ``collected_at > L``.
 
+Time zone: PBS reports times as naive local-time strings (``"Mon Dec 14 14:53:10
+2026"``) and the production code parses them naively, relying on the process and
+the PostgreSQL session sharing the cluster's local zone (true on login nodes).  The
+applier therefore pins ``TZ`` and ``PGTZ`` to the source cluster's zone
+(``--timezone``, default ``America/Chicago``) before anything opens a connection.
+
+History: jobs that start and finish between two snapshots never appear as live,
+so the snapshot path never asks for their history.  The login-node daemon covers
+them with ``HistoryReconciler``; the applier runs the same reconciler against the
+raw history objects, incrementally by ``updated_at`` with a safety overlap.
+
 Known gap: the collector does not ship reservations (``pbs_rstat`` has no JSON
 mode), so reservation tables stay empty.
 """
@@ -24,7 +35,7 @@ import logging
 import os
 import signal
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 from ..pbs_commands import PBSCommands
@@ -42,6 +53,8 @@ class RawSnapshot:
         self.conn = conn
         self.system = system
         self.job_ts: Optional[datetime] = None
+        # When set, an unfiltered history() returns only objects updated after it.
+        self.history_since: Optional[datetime] = None
         self._cache: Dict[str, Dict[str, Any]] = {}
 
     def _q(self, sql: str, args) -> List[tuple]:
@@ -82,10 +95,18 @@ class RawSnapshot:
             rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
                            "WHERE system=%s AND kind='job' AND object_key = ANY(%s)",
                            (self.system, list(job_ids)))
+        elif self.history_since is not None:
+            rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
+                           "WHERE system=%s AND kind='job' AND updated_at > %s",
+                           (self.system, self.history_since))
         else:
             rows = self._q("SELECT object_key, data FROM ingest.pbs_objects "
                            "WHERE system=%s AND kind='job'", (self.system,))
         return {k: d for k, d in rows}
+
+    def max_job_updated_at(self) -> Optional[datetime]:
+        return self._q("SELECT max(updated_at) FROM ingest.pbs_objects "
+                       "WHERE system=%s AND kind='job'", (self.system,))[0][0]
 
 
 class RawPBSCommands(PBSCommands):
@@ -125,11 +146,30 @@ class RawPBSCommands(PBSCommands):
         raise RuntimeError("RawPBSCommands: unsupported command %s" % exe)
 
 
+def pin_timezone(tz: str) -> None:
+    """Make naive datetimes mean cluster-local time in Python and in PostgreSQL."""
+    os.environ["TZ"] = tz
+    os.environ["PGTZ"] = tz  # libpq sends this as the session TimeZone
+    if hasattr(time, "tzset"):  # absent on some non-glibc builds; PGTZ is what stores times
+        time.tzset()
+
+
 class Applier:
-    def __init__(self, source_connect: Callable[[], Any], config, system: str):
+    # Overlap re-scanned on each incremental reconcile: covers ingest commits whose
+    # updated_at (clock_timestamp at write) is earlier than an already-seen max.
+    RECONCILE_OVERLAP = timedelta(minutes=15)
+
+    def __init__(self, source_connect: Callable[[], Any], config, system: str,
+                 timezone: Optional[str] = None,
+                 reconcile_interval: float = 300.0):
+        if timezone:
+            pin_timezone(timezone)
         from ..data_collector import DataCollector
         self.source_connect = source_connect
         self.system = system
+        self.reconcile_interval = reconcile_interval
+        self._reconcile_watermark: Optional[datetime] = None  # None -> full scan
+        self._last_reconcile_mono: Optional[float] = None
         self.collector = DataCollector(config, enable_database=True)
         self._snapshot: Optional[RawSnapshot] = None
         self.collector.pbs_commands = RawPBSCommands(lambda: self._snapshot,
@@ -152,11 +192,38 @@ class Applier:
             result = self.collector.collect_and_persist("hermes-applier")
             self.last_applied = ready
             result["snapshot_at"] = ready.isoformat()
+            rec = self._maybe_reconcile(snap)
+            if rec is not None:
+                result["reconciliation"] = rec
             conn.rollback()
             return result
         finally:
             self._snapshot = None
             conn.close()
+
+
+    def _maybe_reconcile(self, snap: RawSnapshot) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        if (self._last_reconcile_mono is not None
+                and now - self._last_reconcile_mono < self.reconcile_interval):
+            return None
+        self._last_reconcile_mono = now
+        high = snap.max_job_updated_at()
+        if self._reconcile_watermark is not None:
+            snap.history_since = self._reconcile_watermark - self.RECONCILE_OVERLAP
+        try:
+            res = self.collector._run_reconciliation()
+        except Exception:
+            log.exception("history reconciliation failed")
+            return {"status": "failed"}
+        finally:
+            snap.history_since = None
+        if res is None:
+            return None
+        if res.status == "success" and high is not None:
+            self._reconcile_watermark = high
+        return {"status": res.status, "observed": res.observed,
+                "inserted": res.inserted, "repaired": res.repaired}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -170,9 +237,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--poll", type=int, default=60, help="seconds between checks")
     p.add_argument("--orphan-threshold-minutes", type=int, default=180,
                    help="raw history arrives hourly; keep above that cadence")
+    p.add_argument("--timezone", default="America/Chicago",
+                   help="IANA zone PBS on the source cluster reports times in")
+    p.add_argument("--reconcile-interval", type=float, default=300.0,
+                   help="seconds between history reconciliation passes")
     p.add_argument("--init-db", action="store_true", help="create schema if missing, then continue")
     p.add_argument("--once", action="store_true")
     a = p.parse_args(argv)
+    pin_timezone(a.timezone)  # before any DB connection is opened
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     if not a.target_url:
@@ -195,7 +267,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             mig.create_fresh_database()
 
-    applier = Applier(lambda: psycopg2.connect(a.source_dsn), cfg, a.system)
+    applier = Applier(lambda: psycopg2.connect(a.source_dsn), cfg, a.system,
+                      timezone=a.timezone, reconcile_interval=a.reconcile_interval)
     stop = {"flag": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
     while not stop["flag"]:
@@ -205,7 +278,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log.info("applied snapshot %s: %s", res.get("snapshot_at"),
                          {k: res[k] for k in ("jobs_collected", "completed_jobs_collected",
                                               "queues_collected", "nodes_collected",
-                                              "duration_seconds") if k in res})
+                                              "duration_seconds", "reconciliation")
+                                         if k in res})
         except Exception:
             log.exception("apply cycle failed")
         if a.once:
