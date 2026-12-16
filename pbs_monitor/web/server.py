@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from sqlalchemy import create_engine, event, func, or_, and_, text
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import sessionmaker, Session, defer
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
@@ -1551,7 +1551,9 @@ def create_app(config=None) -> FastAPI:
             )
             q = _apply_job_filters(q, queue, queue_exclude, owner, owner_exclude,
                                    project, project_exclude, allocation_type, allocation_type_exclude)
-            jobs = q.all()
+            # Never materialize the multi-KB raw_pbs_data JSON for every job in
+            # the window: with full history (~470k jobs) it OOM-kills the pod.
+            jobs = q.options(defer(Job.raw_pbs_data)).all()
 
             # Build bin list
             bins = []
@@ -1694,7 +1696,9 @@ def create_app(config=None) -> FastAPI:
             )
             q = _apply_job_filters(q, queue, queue_exclude, owner, owner_exclude,
                                    project, project_exclude, allocation_type, allocation_type_exclude)
-            jobs = q.all()
+            # Never materialize the multi-KB raw_pbs_data JSON for every job in
+            # the window: with full history (~470k jobs) it OOM-kills the pod.
+            jobs = q.options(defer(Job.raw_pbs_data)).all()
 
             bins = []
             t = window_start
