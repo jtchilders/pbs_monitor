@@ -11,11 +11,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from sqlalchemy import create_engine, event, func, or_, and_, text
-from sqlalchemy.orm import sessionmaker, Session, defer
+from sqlalchemy.orm import sessionmaker, Session, defer, with_loader_criteria
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, List, Optional
 import asyncio
+import os
 import hashlib
 import re
 import socket
@@ -221,6 +222,24 @@ def _build_node_index(db: Session) -> tuple[list[str], list[int]]:
 # ---------------------------------------------------------------------------
 
 
+def install_system_scope(session_factory, system: Optional[str]) -> None:
+    """Restrict every ORM SELECT involving ``Job`` to ``Job.system == system``.
+
+    The combined Hermes database holds jobs for several clusters; a dashboard
+    instance serves exactly one.  No-op when ``system`` is falsy (single-system
+    login-node deployments keep their current behaviour).
+    """
+    if not system:
+        return
+
+    @event.listens_for(session_factory, "do_orm_execute")
+    def _scope_to_system(state):
+        if state.is_select and not state.is_column_load and not state.is_relationship_load:
+            state.statement = state.statement.options(
+                with_loader_criteria(Job, Job.system == system, include_aliases=True)
+            )
+
+
 def create_app(config=None) -> FastAPI:
     """Create and configure the FastAPI application."""
     # Resolve database URL
@@ -265,6 +284,10 @@ def create_app(config=None) -> FastAPI:
                 cursor.execute(f'SET search_path TO "{schema}", public')
                 cursor.close()
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    # Multi-system DB: PBS_MONITOR_SYSTEM (or database.system) scopes this
+    # dashboard to one cluster's jobs.
+    _system_scope = os.environ.get("PBS_MONITOR_SYSTEM") or getattr(config.database, "system", None)
+    install_system_scope(SessionLocal, _system_scope)
 
     app = FastAPI(title="PBS Monitor Dashboard")
 
