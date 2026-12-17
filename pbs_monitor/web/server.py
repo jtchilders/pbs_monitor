@@ -9,7 +9,7 @@ Reads from the same SQLite database the PBS Monitor daemon writes to.
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from sqlalchemy import create_engine, event, func, or_, and_, text
 from sqlalchemy.orm import sessionmaker, Session, defer, with_loader_criteria
 from datetime import datetime, timezone, timedelta
@@ -300,6 +300,11 @@ def create_app(config=None) -> FastAPI:
     # Logs /agent/v1 requests only; other routes pass straight through.
     app.add_middleware(AgentRequestLogMiddleware)
 
+    # /api/system (Aurora ~225 KB) and /api/snapshot (~300 KB) are highly
+    # compressible JSON.
+    from fastapi.middleware.gzip import GZipMiddleware
+    app.add_middleware(GZipMiddleware, minimum_size=2048)
+
     # ---- dependency ----
     def get_db():
         db = SessionLocal()
@@ -410,7 +415,10 @@ def create_app(config=None) -> FastAPI:
 
     @app.get("/api/system")
     def api_system(db: Session = Depends(get_db)):
-        return _populate_system_cache(db)
+        # Node index/topology are static for the life of the process; let the
+        # browser reuse them for a few minutes instead of refetching each load.
+        return JSONResponse(_populate_system_cache(db),
+                            headers={"Cache-Control": "private, max-age=300"})
 
     @app.get("/api/snapshot")
     def api_snapshot(db: Session = Depends(get_db)):

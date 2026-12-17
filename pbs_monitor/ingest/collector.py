@@ -43,6 +43,47 @@ SOURCES = {
     "server": (["qstat", "-Bf", "-F", "json"], "Server"),
 }
 HISTORY = (["qstat", "-x", "-f", "-F", "json"], "Jobs")
+# pbs_rstat has no JSON mode; its "-f" text is parsed into one dict per reservation.
+RSTAT = ["pbs_rstat", "-f"]
+# Bulky, unused by the dashboard (Aurora: ~1 MB of environment per cycle).
+_RSTAT_DROP = frozenset({"Variable_List"})
+
+
+def parse_rstat_full(text: str) -> Dict[str, Dict[str, str]]:
+    """Parse ``pbs_rstat -f`` output into {reservation_id: {attribute: value}}.
+
+    Blocks start with ``Resv ID: <id>``; attributes are ``key = value``; PBS
+    wraps long values onto tab-indented continuation lines.
+    """
+    out: Dict[str, Dict[str, str]] = {}
+    cur: Optional[Dict[str, str]] = None
+    last: Optional[str] = None
+    for raw in text.splitlines():
+        if raw.startswith("Resv ID:"):
+            cur = {}
+            out[raw.split(":", 1)[1].strip()] = cur
+            last = None
+        elif cur is None or not raw.strip():
+            continue
+        elif raw[:1] in (" ", "\t") and " = " not in raw and last is not None:
+            cur[last] += raw.strip()
+        elif " = " in raw:
+            key, value = raw.strip().split(" = ", 1)
+            last = key.strip()
+            cur[last] = value.strip()
+    for rec in out.values():
+        for k in _RSTAT_DROP:
+            rec.pop(k, None)
+    return out
+
+
+def run_rstat(timeout: int) -> Dict[str, Dict[str, str]]:
+    res = subprocess.run(RSTAT, capture_output=True, timeout=timeout, check=False)
+    text = res.stdout.decode("utf-8", errors="ignore")
+    if res.returncode != 0 and text.strip():
+        raise RuntimeError("pbs_rstat -f exit=%d: %s" % (
+            res.returncode, res.stderr[:300].decode("utf-8", "replace")))
+    return parse_rstat_full(text)  # no reservations -> {} (still shipped as empty)
 
 _BIG_NUM = re.compile(r'"([^"]+)":([0-9]{30,}),')
 
@@ -82,7 +123,7 @@ class Collector:
     def __init__(self, system: str, collector_id: str, spool: client.Spool,
                  uploader: client.Uploader, batch_bytes: int = DEFAULT_BATCH_BYTES,
                  history_every: int = 12, max_pending: int = 2000,
-                 pbs_timeout: int = 180, runner=run_pbs):
+                 pbs_timeout: int = 180, runner=run_pbs, rstat_runner=run_rstat):
         self.system = system
         self.collector_id = collector_id
         self.spool = spool
@@ -92,6 +133,7 @@ class Collector:
         self.max_pending = max_pending
         self.pbs_timeout = pbs_timeout
         self.runner = runner
+        self.rstat_runner = rstat_runner
         self.epoch = int(time.time())
         self.sequence = 0
         self.cycle = 0
@@ -113,6 +155,21 @@ class Collector:
             recs = [{"key": str(k), "observed_at": ts, "data": v}
                     for k, v in data.items() if isinstance(v, dict)]
             out.append((kind, recs, now))
+        # Reservations: an empty list is still shipped, so the applier can tell
+        # "no reservations now" from "nothing collected".
+        now = datetime.now(timezone.utc)
+        try:
+            resv = self.rstat_runner(self.pbs_timeout)
+        except Exception as exc:
+            log.error("source reservation failed: %s", exc)
+        else:
+            ts = protocol.format_timestamp(now)
+            entry = ("reservation", [{"key": k, "observed_at": ts, "data": v}
+                                     for k, v in resv.items()], now)
+            # The server batch marks a snapshot complete for the applier; ship
+            # reservations before it so they are applied in the same cycle.
+            idx = next((i for i, o in enumerate(out) if o[0] == "server"), len(out))
+            out.insert(idx, entry)
         return out
 
     def run_once(self) -> Dict:

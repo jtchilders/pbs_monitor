@@ -200,6 +200,8 @@ const app = createApp({
         let cellSize = 10;
         let nodeToJobMap = new Map();
         let jobToIndices = new Map();
+        let snapPosMap = new Map();
+        let snapPosMapFor = null;
 
         // ── derived ──
 
@@ -595,15 +597,19 @@ const app = createApp({
         function rebuildIndexes() {
             nodeToJobMap = new Map();
             jobToIndices = new Map();
+            // snapshot_index -> layout position. The node set is static, so build
+            // the lookup once per systemInfo instead of an O(N) indexOf per node.
+            if (snapPosMapFor !== systemInfo.value) {
+                snapPosMap = new Map((systemInfo.value?.snapshot_indices || []).map((s, i) => [s, i]));
+                snapPosMapFor = systemInfo.value;
+            }
             for (const job of (snapshot.value?.jobs?.running || [])) {
                 const indices = job.node_indices || [];
                 // Store as Set of positions in our layout (0-based into node_index)
                 const layoutPositions = new Set();
-                const snapIndices = systemInfo.value?.snapshot_indices || [];
                 for (const snapIdx of indices) {
-                    // Find which layout position has this snapshot_index
-                    const pos = snapIndices.indexOf(snapIdx);
-                    if (pos !== -1) {
+                    const pos = snapPosMap.get(snapIdx);
+                    if (pos !== undefined) {
                         layoutPositions.add(pos);
                         nodeToJobMap.set(pos, job.job_id);
                     }
@@ -921,7 +927,10 @@ const app = createApp({
 
         function onResize() { computeLayout(); requestAnimationFrame(drawMap); }
 
-        watch(snapshot, () => {
+        // Redraw on new data AND when the canvas first mounts: the first snapshot
+        // arrives while the loading overlay is still up (canvas not in the DOM),
+        // so watching snapshot alone left the map blank until the next 30 s poll.
+        watch([snapshot, nodeCanvas], () => {
             nextTick(() => { computeLayout(); requestAnimationFrame(drawMap); });
         });
 

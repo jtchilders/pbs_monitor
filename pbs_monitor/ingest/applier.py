@@ -24,8 +24,10 @@ so the snapshot path never asks for their history.  The login-node daemon covers
 them with ``HistoryReconciler``; the applier runs the same reconciler against the
 raw history objects, incrementally by ``updated_at`` with a safety overlap.
 
-Known gap: the collector does not ship reservations (``pbs_rstat`` has no JSON
-mode), so reservation tables stay empty.
+Reservations: ``pbs_rstat`` has no JSON mode, so the collector parses
+``pbs_rstat -f`` into one attribute dict per reservation and ships the full set
+every cycle (possibly empty).  The applier treats the newest reservation batch
+as authoritative, so a reservation absent from it is gone from PBS.
 """
 from __future__ import annotations
 
@@ -89,6 +91,21 @@ class RawSnapshot:
             self._cache[kind] = {k: d for k, d in rows}
         return self._cache[kind]
 
+    def reservations(self) -> Dict[str, Any]:
+        """Reservations in the newest reservation batch (empty batch -> none).
+
+        Keyed off the receipt, not ``max(observed_at)`` of the objects: an empty
+        batch writes no objects, and the previous set must not linger.
+        """
+        if "reservation" not in self._cache:
+            rows = self._q("SELECT o.object_key, o.data FROM ingest.pbs_objects o "
+                           "WHERE o.system=%s AND o.kind='reservation' AND o.observed_at = "
+                           "(SELECT max(collected_at) FROM ingest.receipts "
+                           " WHERE system=%s AND kind='reservation')",
+                           (self.system, self.system))
+            self._cache["reservation"] = {k: d for k, d in rows}
+        return self._cache["reservation"]
+
     def history(self, job_ids: Optional[List[str]]) -> Dict[str, Any]:
         """``qstat -x`` equivalent: last known object for the given (or all) jobs."""
         if job_ids:
@@ -116,6 +133,25 @@ class RawPBSCommands(PBSCommands):
         super().__init__(timeout=timeout, use_sample_data=False)
         self._snap = snapshot_provider
 
+    def pbs_rstat_all_detailed(self):
+        """All reservations from one ``pbs_rstat -f`` rendering (no summary pass).
+
+        The summary/short-id path exists for live PBS; here the full IDs are
+        already known, so parse each block directly.
+        """
+        from ..models.reservation import PBSReservation
+        text = self._run_command(["pbs_rstat", "-f"])
+        out = []
+        for block in text.split("\n\nResv ID: "):
+            block = block if block.startswith("Resv ID: ") else "Resv ID: " + block
+            if block.strip() == "Resv ID:":
+                continue
+            try:
+                out.append(PBSReservation.from_detailed_output(block))
+            except Exception as exc:  # one malformed record must not drop the rest
+                log.warning("skipping unparsable reservation: %s", exc)
+        return out
+
     def _run_command(self, command: List[str], timeout: Optional[int] = None) -> str:
         exe = os.path.basename(command[0])
         args = command[1:]
@@ -142,7 +178,15 @@ class RawPBSCommands(PBSCommands):
                 nodes = {k: v for k, v in nodes.items() if k in names}
             return json.dumps({"nodes": nodes})
         if exe == "pbs_rstat":
-            return ""  # reservations are not shipped by the collector
+            # Re-render the shipped attribute dicts as ``pbs_rstat -f`` text so
+            # the production parser (PBSReservation.from_detailed_output) is reused.
+            resv = self._snap().reservations()
+            ids = [a for a in args if not a.startswith("-")]
+            if "-f" in args:
+                return "\n\n".join(
+                    "Resv ID: %s\n%s" % (rid, "\n".join("%s = %s" % kv for kv in attrs.items()))
+                    for rid, attrs in resv.items() if not ids or rid in ids)
+            raise RuntimeError("RawPBSCommands: only pbs_rstat -f is supported")
         raise RuntimeError("RawPBSCommands: unsupported command %s" % exe)
 
 
