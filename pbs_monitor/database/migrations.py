@@ -85,6 +85,9 @@ class DatabaseMigration:
             if 'jobs' in existing:
                 job_cols = [c['name'] for c in inspector.get_columns('jobs')]
                 if 'system' in job_cols:
+                    if 'queues' in existing and 'system' in [
+                            c['name'] for c in inspector.get_columns('queues')]:
+                        return "1.6.0"
                     return "1.5.0"
                 if 'run_count' in job_cols:
                     return "1.4.0"
@@ -160,9 +163,16 @@ class DatabaseMigration:
 
         # Always ensure the auxiliary audit table exists, regardless of version.
         # This is NOT a numbered migration; it is idempotent on every call.
+        # (Must precede v1.6, which adds a system column to it.)
         self.ensure_history_reconciliation_log_table()
 
-        if current_version != "1.5.0":
+        # Migration path from 1.5.0 to 1.6.0 (system on supporting tables)
+        if current_version == "1.5.0":
+            logger.info("Migrating from v1.5.0 to v1.6.0 (system on supporting tables)")
+            self.migrate_to_v1_6_system_tables()
+            current_version = "1.6.0"
+
+        if current_version != "1.6.0":
             logger.warning(f"Unknown schema version: {current_version}")
     
     def migrate_to_v1_1_reservations(self) -> None:
@@ -575,6 +585,164 @@ class DatabaseMigration:
         logger.info(f"v1.5 system backfill complete: {stats}")
         return stats
 
+
+    # ------------------------------------------------------------------
+    # v1.6.0 – system column on every supporting table
+    # ------------------------------------------------------------------
+
+    V1_6_SYSTEM_TABLES = (
+        'queues', 'queue_snapshots', 'nodes', 'node_snapshots', 'system_snapshots',
+        'reservations', 'reservation_history', 'reservation_utilization',
+        'data_collection_log', 'history_reconciliation_log',
+    )
+
+    def migrate_to_v1_6_system_tables(self, system_value: Optional[str] = None) -> None:
+        """Make the supporting tables multi-cluster safe (v1.6).
+
+        Adds ``system VARCHAR(32) NOT NULL DEFAULT ''`` to every supporting
+        table and re-keys the two tables whose natural keys collide across
+        clusters:
+
+        * ``queues``  PK ``name``            -> ``(system, name)``
+          (queue names such as ``debug`` exist on both Aurora and Polaris);
+        * ``nodes``   PK ``name``            -> ``(system, name)`` and
+          ``UNIQUE(snapshot_index)``         -> ``UNIQUE(system, snapshot_index)``
+          (compact node snapshots index nodes cluster-locally from 0).
+
+        The ``queue_snapshots.queue_name -> queues.name`` foreign key is
+        dropped (it cannot reference a composite key without also carrying
+        ``system``; the ORM relationship joins on both columns instead).
+        Reservation IDs embed the PBS server hostname, so reservation keys and
+        their foreign keys are unchanged.
+
+        Existing rows are stamped with ``system_value`` (default: the
+        ``pbs.system`` config value).  With neither set they keep ``''``
+        (single-cluster databases: harmless, nothing filters on it).
+
+        **IMPORTANT – DB BACKUP FIRST** (``pg_dump`` / ``pbs-monitor database
+        backup``).  Idempotent; runs in one transaction on PostgreSQL.
+        """
+        system_value = system_value or getattr(self.config.pbs, 'system', None) or ''
+        engine = self.db_manager.engine
+        logger.info(f"Migrating to v1.6 – system on supporting tables (stamp={system_value!r})")
+        if engine.dialect.name == 'postgresql':
+            self._v1_6_postgres(system_value)
+        else:
+            self._v1_6_sqlite(system_value)
+        logger.info("Migration to v1.6.0 completed successfully")
+
+    def _v1_6_postgres(self, system_value: str) -> None:
+        engine = self.db_manager.engine
+        insp = inspect(engine)
+        tables = set(insp.get_table_names())
+        with engine.begin() as conn:
+            for t in self.V1_6_SYSTEM_TABLES:
+                if t not in tables:
+                    continue
+                if 'system' not in [c['name'] for c in insp.get_columns(t)]:
+                    # PG 11+: ADD COLUMN with a constant default is metadata-only,
+                    # so existing rows are stamped without rewriting large
+                    # snapshot tables; the default then reverts to ''.
+                    lit = system_value.replace("'", "''")
+                    conn.execute(text(
+                        f"ALTER TABLE {t} ADD COLUMN system VARCHAR(32) NOT NULL "
+                        f"DEFAULT '{lit}'"))
+                    conn.execute(text(f"ALTER TABLE {t} ALTER COLUMN system SET DEFAULT ''"))
+                elif system_value:
+                    conn.execute(text(f"UPDATE {t} SET system = :s WHERE system = ''"),
+                                 {"s": system_value})
+                if t not in ('queues', 'nodes'):
+                    conn.execute(text(
+                        f"CREATE INDEX IF NOT EXISTS ix_{t}_system ON {t} (system)"))
+            for fk in insp.get_foreign_keys('queue_snapshots'):
+                if fk.get('referred_table') == 'queues' and fk.get('name'):
+                    conn.execute(text(
+                        f'ALTER TABLE queue_snapshots DROP CONSTRAINT "{fk["name"]}"'))
+            for t in ('queues', 'nodes'):
+                pk = insp.get_pk_constraint(t)
+                if pk.get('constrained_columns') != ['system', 'name']:
+                    if pk.get('name'):
+                        conn.execute(text(f'ALTER TABLE {t} DROP CONSTRAINT "{pk["name"]}"'))
+                    conn.execute(text(
+                        f"ALTER TABLE {t} ADD CONSTRAINT {t}_pkey PRIMARY KEY (system, name)"))
+            for uc in insp.get_unique_constraints('nodes'):
+                if uc.get('column_names') == ['snapshot_index'] and uc.get('name'):
+                    conn.execute(text(f'ALTER TABLE nodes DROP CONSTRAINT "{uc["name"]}"'))
+            for ix in insp.get_indexes('nodes'):
+                if ix.get('unique') and ix.get('column_names') == ['snapshot_index']:
+                    conn.execute(text(f'DROP INDEX IF EXISTS "{ix["name"]}"'))
+            if 'uq_nodes_system_snapshot_index' not in {
+                    uc.get('name') for uc in insp.get_unique_constraints('nodes')}:
+                conn.execute(text(
+                    "ALTER TABLE nodes ADD CONSTRAINT uq_nodes_system_snapshot_index "
+                    "UNIQUE (system, snapshot_index)"))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_queue_snapshots_system_timestamp "
+                "ON queue_snapshots (system, timestamp)"))
+
+    def _v1_6_sqlite(self, system_value: str) -> None:
+        """SQLite cannot alter keys in place: rebuild queues/nodes/queue_snapshots.
+
+        Runs on a raw DBAPI connection in autocommit mode with an explicit
+        BEGIN/COMMIT: pysqlite's legacy implicit transactions otherwise commit
+        the DDL while silently dropping the INSERT that copies the rows.
+        """
+        from sqlalchemy.schema import CreateIndex, CreateTable
+
+        engine = self.db_manager.engine
+        insp = inspect(engine)
+        tables = set(insp.get_table_names())
+        plan = []
+        for t in self.V1_6_SYSTEM_TABLES:
+            if t not in tables:
+                continue
+            cols = [c['name'] for c in insp.get_columns(t)]
+            if 'system' in cols:
+                plan.append((t, 'stamp', cols, []))
+            elif t in ('queues', 'nodes', 'queue_snapshots'):
+                plan.append((t, 'rebuild', cols, [ix['name'] for ix in insp.get_indexes(t)]))
+            else:
+                plan.append((t, 'add', cols, []))
+        dialect = engine.dialect
+        raw = engine.raw_connection()
+        try:
+            dbapi = raw.driver_connection
+            prev = dbapi.isolation_level
+            dbapi.isolation_level = None
+            cur = dbapi.cursor()
+            cur.execute("PRAGMA foreign_keys=OFF")
+            cur.execute("BEGIN")
+            try:
+                for t, action, cols, old_ix in plan:
+                    if action == 'rebuild':
+                        mt = Base.metadata.tables[t]
+                        cur.execute(f"ALTER TABLE {t} RENAME TO _v15_{t}")
+                        for name in old_ix:
+                            cur.execute(f'DROP INDEX IF EXISTS "{name}"')
+                        cur.execute(str(CreateTable(mt).compile(dialect=dialect)))
+                        for ix in mt.indexes:
+                            cur.execute(str(CreateIndex(ix).compile(dialect=dialect)))
+                        common = ", ".join(c for c in cols if c in mt.c)
+                        cur.execute(f"INSERT INTO {t} ({common}, system) "
+                                    f"SELECT {common}, ? FROM _v15_{t}", (system_value,))
+                        cur.execute(f"DROP TABLE _v15_{t}")
+                        continue
+                    if action == 'add':
+                        cur.execute(f"ALTER TABLE {t} ADD COLUMN system "
+                                    f"VARCHAR(32) NOT NULL DEFAULT ''")
+                        cur.execute(f"CREATE INDEX IF NOT EXISTS ix_{t}_system ON {t} (system)")
+                    if system_value:
+                        cur.execute(f"UPDATE {t} SET system = ? WHERE system = ''",
+                                    (system_value,))
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            finally:
+                cur.execute("PRAGMA foreign_keys=ON")
+                dbapi.isolation_level = prev
+        finally:
+            raw.close()
 
     # ------------------------------------------------------------------
     # T0 Backfill – populate exit_status + outcome_class for existing rows

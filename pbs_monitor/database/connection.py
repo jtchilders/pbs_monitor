@@ -128,6 +128,11 @@ class DatabaseManager:
                 logger.info(f"Using Postgres schema: {schema}")
         
         self.session_factory = sessionmaker(bind=self.engine)
+        # Combined multi-cluster DB: scope every session to pbs.system (reads
+        # filtered, writes stamped).  No-op when pbs.system is unset.
+        from .system_scope import install_system_scope
+        install_system_scope(self.session_factory,
+                             getattr(getattr(self.config, 'pbs', None), 'system', None))
         self._initialized = True
         
         logger.debug("Database connection initialized successfully")

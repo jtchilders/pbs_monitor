@@ -24,6 +24,7 @@ import time as _time
 
 import json as _json
 
+from pbs_monitor.database.system_scope import install_system_scope  # noqa: F401 (re-export)
 from pbs_monitor.database.models import (
     Job, JobState, Node, NodeSnapshot, SystemSnapshot,
     DataCollectionLog, Reservation, ReservationUtilization,
@@ -222,24 +223,6 @@ def _build_node_index(db: Session) -> tuple[list[str], list[int]]:
 # ---------------------------------------------------------------------------
 
 
-def install_system_scope(session_factory, system: Optional[str]) -> None:
-    """Restrict every ORM SELECT involving ``Job`` to ``Job.system == system``.
-
-    The combined Hermes database holds jobs for several clusters; a dashboard
-    instance serves exactly one.  No-op when ``system`` is falsy (single-system
-    login-node deployments keep their current behaviour).
-    """
-    if not system:
-        return
-
-    @event.listens_for(session_factory, "do_orm_execute")
-    def _scope_to_system(state):
-        if state.is_select and not state.is_column_load and not state.is_relationship_load:
-            state.statement = state.statement.options(
-                with_loader_criteria(Job, Job.system == system, include_aliases=True)
-            )
-
-
 def create_app(config=None) -> FastAPI:
     """Create and configure the FastAPI application."""
     # Resolve database URL
@@ -286,8 +269,13 @@ def create_app(config=None) -> FastAPI:
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     # Multi-system DB: PBS_MONITOR_SYSTEM (or database.system) scopes this
     # dashboard to one cluster's jobs.
-    _system_scope = os.environ.get("PBS_MONITOR_SYSTEM") or getattr(config.database, "system", None)
+    _system_scope = (os.environ.get("PBS_MONITOR_SYSTEM")
+                     or getattr(config.database, "system", None)
+                     or getattr(getattr(config, "pbs", None), "system", None))
     install_system_scope(SessionLocal, _system_scope)
+    # Raw text() SQL bypasses ORM scoping: these fragments filter explicitly.
+    _sys_params = {"sys": _system_scope} if _system_scope else {}
+    _sys_and = " AND system = :sys" if _system_scope else ""
 
     app = FastAPI(title="PBS Monitor Dashboard")
 
@@ -1321,7 +1309,7 @@ def create_app(config=None) -> FastAPI:
     # ---- analytics helpers ----
 
     from pbs_monitor.web.analytics_cache import make_cache
-    _analytics_cache = make_cache(db_url, engine=engine)
+    _analytics_cache = make_cache(db_url, engine=engine, namespace=_system_scope)
 
     # total-nodes module-level cache (refreshed every 5 min)
     _tnc: dict[str, Any] = {"value": None, "ts": 0.0}
@@ -2532,10 +2520,10 @@ def create_app(config=None) -> FastAPI:
             rows = db.execute(  # type: ignore[attr-defined]
                 text(
                     "SELECT timestamp FROM system_snapshots "
-                    "WHERE timestamp >= :ws AND timestamp <= :we "
+                    "WHERE timestamp >= :ws AND timestamp <= :we" + _sys_and + " "
                     "ORDER BY timestamp"
                 ),
-                {"ws": window_start_naive, "we": now_naive},
+                {"ws": window_start_naive, "we": now_naive, **_sys_params},
             ).fetchall()
 
             timestamps_raw = [r[0] for r in rows]
@@ -2577,10 +2565,10 @@ def create_app(config=None) -> FastAPI:
                     "SELECT timestamp, collection_type, error_message "
                     "FROM data_collection_log "
                     "WHERE UPPER(CAST(status AS VARCHAR)) != 'SUCCESS' "
-                    "  AND timestamp >= :ws "
+                    "  AND timestamp >= :ws" + _sys_and + " "
                     "ORDER BY timestamp DESC"
                 ),
-                {"ws": window_start_naive},
+                {"ws": window_start_naive, **_sys_params},
             ).fetchall()
 
             failures = [
@@ -2596,9 +2584,10 @@ def create_app(config=None) -> FastAPI:
             last_ok_row = db.execute(  # type: ignore[attr-defined]
                 text(
                     "SELECT timestamp FROM data_collection_log "
-                    "WHERE UPPER(CAST(status AS VARCHAR)) = 'SUCCESS' "
+                    "WHERE UPPER(CAST(status AS VARCHAR)) = 'SUCCESS'" + _sys_and + " "
                     "ORDER BY timestamp DESC LIMIT 1"
-                )
+                ),
+                _sys_params,
             ).fetchone()
 
             last_success_age_min = None

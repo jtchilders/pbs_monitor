@@ -957,7 +957,7 @@ class TestAuditTableEnsured:
         from pbs_monitor.database.migrations import DatabaseMigration
 
         dm = DatabaseMigration(initialized_db)
-        assert dm.check_schema_version() == "1.5.0"
+        assert dm.check_schema_version() == "1.6.0"
 
     def test_table_has_required_columns(self, initialized_db):
         from pbs_monitor.database.migrations import DatabaseMigration
@@ -1000,7 +1000,7 @@ class TestAuditTableEnsured:
 
         dm = DatabaseMigration(temp_db_config)
         dm.migrate_to_latest()  # fresh DB → all tables including hrlog
-        assert dm.check_schema_version() == "1.5.0"
+        assert dm.check_schema_version() == "1.6.0"
         inspector = sa_inspect(dm.db_manager.engine)
         assert "history_reconciliation_log" in inspector.get_table_names()
 

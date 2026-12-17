@@ -242,7 +242,7 @@ class TestMigration:
         m = DatabaseMigration(initialized_db)
         # A fresh DB initialized from current models already has system.
         version = m.check_schema_version()
-        assert version == "1.5.0"
+        assert version == "1.6.0"
 
 
 class TestBackfill:

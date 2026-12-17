@@ -158,12 +158,17 @@ class _PostgresCache:
 class AnalyticsCache:
     """Unified analytics cache.  Delegates to SQLite or Postgres backend."""
 
-    def __init__(self, backend: _SQLiteCache | _PostgresCache) -> None:
+    def __init__(self, backend: _SQLiteCache | _PostgresCache,
+                 namespace: str | None = None) -> None:
         self._backend = backend
+        # Dashboards for different clusters share one cache table in the
+        # combined DB; the namespace (system name) keeps their entries apart.
+        self._namespace = namespace
 
-    @staticmethod
-    def make_key(params: dict[str, Any]) -> str:
-        """Return SHA256 hex digest of canonical JSON of params."""
+    def make_key(self, params: dict[str, Any]) -> str:
+        """Return SHA256 hex digest of canonical JSON of params (+ namespace)."""
+        if self._namespace:
+            params = {**params, "__system__": self._namespace}
         canonical = json.dumps(params, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -174,7 +179,8 @@ class AnalyticsCache:
         self._backend.set(key, data)
 
 
-def make_cache(main_db_url: str, engine: Engine | None = None) -> AnalyticsCache:
+def make_cache(main_db_url: str, engine: Engine | None = None,
+               namespace: str | None = None) -> AnalyticsCache:
     """
     Build the appropriate AnalyticsCache for the configured DB backend.
 
@@ -183,7 +189,7 @@ def make_cache(main_db_url: str, engine: Engine | None = None) -> AnalyticsCache
     - SQLite: a separate ``analytics_cache.db`` file alongside the main DB.
     """
     if main_db_url.startswith("postgresql") and engine is not None:
-        return AnalyticsCache(_PostgresCache(engine))
+        return AnalyticsCache(_PostgresCache(engine), namespace)
 
     # SQLite fallback
     if main_db_url.startswith("sqlite:///"):
@@ -191,4 +197,4 @@ def make_cache(main_db_url: str, engine: Engine | None = None) -> AnalyticsCache
         cache_path = str(Path(main_path).parent / "analytics_cache.db")
     else:
         cache_path = str(Path.home() / ".pbs_monitor_analytics_cache.db")
-    return AnalyticsCache(_SQLiteCache(cache_path))
+    return AnalyticsCache(_SQLiteCache(cache_path), namespace)

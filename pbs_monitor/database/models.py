@@ -263,6 +263,8 @@ class Queue(Base):
     """
     __tablename__ = 'queues'
     
+    # (system, name): queue names collide across clusters (e.g. 'debug').
+    system = Column(String(32), primary_key=True, default="", server_default="")
     name = Column(String(100), primary_key=True)
     queue_type = Column(String(50), default="execution")
     
@@ -287,7 +289,9 @@ class Queue(Base):
     raw_pbs_data = Column(FlexJSON)
     
     # Relationships
-    snapshots = relationship("QueueSnapshot", back_populates="queue")
+    snapshots = relationship("QueueSnapshot", back_populates="queue",
+                             primaryjoin="and_(Queue.system == foreign(QueueSnapshot.system), "
+                                         "Queue.name == foreign(QueueSnapshot.queue_name))")
     
     def is_enabled(self) -> bool:
         """Check if queue is enabled (from latest snapshot)"""
@@ -313,7 +317,8 @@ class QueueSnapshot(Base):
     __tablename__ = 'queue_snapshots'
     
     id = Column(Integer, primary_key=True)
-    queue_name = Column(String(100), ForeignKey('queues.name'), index=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
+    queue_name = Column(String(100), index=True)
     timestamp = Column(DateTime(timezone=True), default=func.now())
     
     # State
@@ -333,12 +338,15 @@ class QueueSnapshot(Base):
     data_collection_id = Column(Integer, ForeignKey('data_collection_log.id'))
     
     # Relationships
-    queue = relationship("Queue", back_populates="snapshots")
+    queue = relationship("Queue", back_populates="snapshots",
+                         primaryjoin="and_(Queue.system == foreign(QueueSnapshot.system), "
+                                     "Queue.name == foreign(QueueSnapshot.queue_name))")
     collection_event = relationship("DataCollectionLog")
     
     # Indexes
     __table_args__ = (
         Index('ix_queue_snapshots_name_timestamp', 'queue_name', 'timestamp'),
+        Index('ix_queue_snapshots_system_timestamp', 'system', 'timestamp'),
     )
 
 class Node(Base):
@@ -350,6 +358,7 @@ class Node(Base):
     """
     __tablename__ = 'nodes'
     
+    system = Column(String(32), primary_key=True, default="", server_default="")
     name = Column(String(100), primary_key=True)
     
     # Hardware specs
@@ -363,12 +372,17 @@ class Node(Base):
     first_seen = Column(DateTime(timezone=True), default=func.now())
     last_updated = Column(DateTime(timezone=True), default=func.now(), onupdate=func.now())
     is_active = Column(Boolean, default=True)
-    snapshot_index = Column(Integer, unique=True)
+    # Unique per system: compact node snapshots index nodes cluster-locally.
+    snapshot_index = Column(Integer)
     
     # Raw data
     raw_pbs_data = Column(FlexJSON)
     
     # Relationships (node snapshots now stored in compact form)
+
+    __table_args__ = (
+        UniqueConstraint('system', 'snapshot_index', name='uq_nodes_system_snapshot_index'),
+    )
 
 class NodeSnapshot(Base):
     """
@@ -380,6 +394,7 @@ class NodeSnapshot(Base):
     __tablename__ = 'node_snapshots'
     
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     timestamp = Column(DateTime(timezone=True), default=func.now(), index=True)
     snapshot_data = Column(Text, nullable=False)
     node_count = Column(Integer, default=0)
@@ -398,6 +413,7 @@ class SystemSnapshot(Base):
     __tablename__ = 'system_snapshots'
     
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     timestamp = Column(DateTime(timezone=True), default=func.now())
     
     # Job statistics
@@ -442,6 +458,7 @@ class Reservation(Base):
     
     # Primary identifiers
     reservation_id = Column(String(200), primary_key=True)  # Full ID can be long
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     reservation_name = Column(String(200))
     owner = Column(String(50), index=True)
     
@@ -499,6 +516,7 @@ class ReservationHistory(Base):
     __tablename__ = 'reservation_history'
     
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     reservation_id = Column(String(200), ForeignKey('reservations.reservation_id'), index=True)
     timestamp = Column(DateTime(timezone=True), default=func.now())
     
@@ -527,6 +545,7 @@ class ReservationUtilization(Base):
     __tablename__ = 'reservation_utilization'
     
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     reservation_id = Column(String(200), ForeignKey('reservations.reservation_id'), index=True)
     analysis_timestamp = Column(DateTime(timezone=True), default=func.now())
     
@@ -580,6 +599,7 @@ class HistoryReconciliationLog(Base):
     __tablename__ = 'history_reconciliation_log'
 
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     start_time = Column(DateTime(timezone=True), default=func.now())
     end_time = Column(DateTime(timezone=True))
 
@@ -621,6 +641,7 @@ class DataCollectionLog(Base):
     __tablename__ = 'data_collection_log'
     
     id = Column(Integer, primary_key=True)
+    system = Column(String(32), nullable=False, default="", server_default="", index=True)
     timestamp = Column(DateTime(timezone=True), default=func.now())
     
     # Collection details

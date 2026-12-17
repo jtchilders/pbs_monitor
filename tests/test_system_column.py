@@ -27,7 +27,7 @@ class TestMigrationV15:
         m.create_fresh_database()
         cols = [c["name"] for c in inspect(m.db_manager.engine).get_columns("jobs")]
         assert "system" in cols
-        assert m.check_schema_version() == "1.5.0"
+        assert m.check_schema_version() == "1.6.0"
 
     def test_migrate_adds_column_and_idempotent(self, tmp_path):
         m, _ = _mk_migration(tmp_path, "v15mig.db")
