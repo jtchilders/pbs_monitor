@@ -3,7 +3,7 @@ Data Collector for PBS Monitor - Orchestrates data gathering from PBS system
 """
 
 import logging
-from typing import Dict, List, Optional, Set, Tuple, Any
+from typing import Iterable, Dict, List, Optional, Set, Tuple, Any
 from datetime import datetime, timedelta, timezone
 import threading
 import time
@@ -517,14 +517,22 @@ class DataCollector:
       """
       return self.get_jobs(user=user)
    
-   def _populate_job_state_cache_if_needed(self) -> None:
-      """Populate job state cache from database on first use"""
+   def _populate_job_state_cache_if_needed(self, job_ids: Iterable[str]) -> None:
+      """Fill the job state cache from the database for jobs not yet cached.
+
+      Only ``job_ids`` (the current snapshot) are looked up.  Loading the
+      latest state of *every* job each cycle made memory grow with total
+      history (OOM on the combined multi-cluster Hermes database).
+      """
       if not self._database_enabled:
          return
       
+      missing = [j for j in job_ids if j not in self._job_state_cache]
+      if not missing:
+         return
       try:
          job_repo = self._repository_factory.get_job_repository()
-         latest_states = job_repo.get_latest_job_states()
+         latest_states = job_repo.get_latest_job_states(missing)
          
          with self._update_lock:
             self._job_state_cache.update(latest_states)
@@ -544,8 +552,8 @@ class DataCollector:
       # Import here to avoid circular import
       from .database.models import JobHistory
       
-      # Ensure cache is populated
-      self._populate_job_state_cache_if_needed()
+      # Ensure cache holds the DB state of every job in this snapshot
+      self._populate_job_state_cache_if_needed(job.job_id for job in current_jobs)
       
       history_entries = []
       cache_updates = {}

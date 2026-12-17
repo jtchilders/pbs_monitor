@@ -4,7 +4,7 @@ Database repositories for PBS Monitor
 Provides data access layer for database operations.
 """
 
-from typing import List, Optional, Dict, Any, Union, TYPE_CHECKING
+from typing import Iterable, List, Optional, Dict, Any, Union, TYPE_CHECKING
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import desc, func, and_, or_
 from sqlalchemy.orm import Session
@@ -218,14 +218,30 @@ class JobRepository(BaseRepository):
             session.add_all(job_histories)
             session.commit()
     
-    def get_latest_job_states(self) -> Dict[str, 'JobStateInfo']:
-        """Get the latest state information for all jobs from job_history"""
+    def get_latest_job_states(self, job_ids: Optional[Iterable[str]] = None
+                              ) -> Dict[str, 'JobStateInfo']:
+        """Latest job_history state per job.
+
+        ``job_ids`` restricts the lookup to those jobs (queried in chunks).
+        Without it every job in the database is loaded, which is unbounded on
+        a long-lived or combined multi-cluster database; callers on the
+        collection path must pass the current snapshot's job ids.
+        """
+        if job_ids is None:
+            return self._latest_job_states_for(None)
+        ids = list(dict.fromkeys(job_ids))
+        result: Dict[str, 'JobStateInfo'] = {}
+        for i in range(0, len(ids), 5000):
+            result.update(self._latest_job_states_for(ids[i:i + 5000]))
+        return result
+
+    def _latest_job_states_for(self, job_ids: Optional[List[str]]) -> Dict[str, 'JobStateInfo']:
         from ..data_collector import JobStateInfo  # Import here to avoid circular import
-        
+
+        if job_ids is not None and not job_ids:
+            return {}
         with self.get_session() as session:
-            # Get the latest job_history entry for each job_id
-            # Use a window function to get the most recent entry per job
-            subquery = session.query(
+            base = session.query(
                 JobHistory.job_id,
                 JobHistory.state,
                 JobHistory.priority,
@@ -236,8 +252,11 @@ class JobRepository(BaseRepository):
                     partition_by=JobHistory.job_id,
                     order_by=JobHistory.timestamp.desc()
                 ).label('rn')
-            ).subquery()
-            
+            )
+            if job_ids is not None:
+                base = base.filter(JobHistory.job_id.in_(job_ids))
+            subquery = base.subquery()
+
             # Get only the most recent entries (rn = 1)
             latest_entries = session.query(subquery).filter(subquery.c.rn == 1).all()
             
