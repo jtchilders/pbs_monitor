@@ -70,6 +70,8 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import text
+
+from ..database.system_scope import sql_system_filter
 from sqlalchemy.orm import Session
 
 from .slack import SlackMessage
@@ -176,6 +178,7 @@ def down_node_surge(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessa
                latest_unavailable >= jump_factor * baseline_unavailable
     where baseline is the unavailable count ~1 lookback_hours ago.
     """
+    sysf, sysp = sql_system_filter(db)  # raw SQL bypasses ORM scoping
     rc = _rule_cfg(cfg, "down_node_surge")
     min_unavailable = int(rc.get("min_unavailable", 30))
     jump_factor = float(rc.get("jump_factor", 2.0))
@@ -185,8 +188,9 @@ def down_node_surge(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessa
     latest = db.execute(
         text(
             "SELECT timestamp, total_nodes, available_nodes "
-            "FROM system_snapshots ORDER BY timestamp DESC LIMIT 1"
-        )
+            f"FROM system_snapshots WHERE 1=1{sysf} ORDER BY timestamp DESC LIMIT 1"
+        ),
+        sysp,
     ).fetchone()
     if not latest or latest[1] is None or latest[2] is None:
         return None
@@ -200,9 +204,9 @@ def down_node_surge(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessa
     baseline = db.execute(
         text(
             "SELECT total_nodes, available_nodes FROM system_snapshots "
-            "WHERE timestamp <= :cut ORDER BY timestamp DESC LIMIT 1"
+            f"WHERE timestamp <= :cut{sysf} ORDER BY timestamp DESC LIMIT 1"
         ),
-        {"cut": baseline_cutoff},
+        {"cut": baseline_cutoff, **sysp},
     ).fetchone()
 
     baseline_unavailable = 0
@@ -252,6 +256,7 @@ def queue_drying(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessage]
     Condition: aggregate_queued(exec_queues) <= min_queued_jobs
                AND system utilization >= high_util_pct
     """
+    sysf, sysp = sql_system_filter(db)  # raw SQL bypasses ORM scoping
     rc = _rule_cfg(cfg, "queue_drying")
     exec_queues: List[str] = list(rc.get("exec_queues", ["small", "medium", "large"]))
     routing_label: str = str(rc.get("routing_label", "prod"))
@@ -263,8 +268,9 @@ def queue_drying(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessage]
     sysrow = db.execute(
         text(
             "SELECT total_nodes, available_nodes FROM system_snapshots "
-            "ORDER BY timestamp DESC LIMIT 1"
-        )
+            f"WHERE 1=1{sysf} ORDER BY timestamp DESC LIMIT 1"
+        ),
+        sysp,
     ).fetchone()
     if not sysrow or not sysrow[0]:
         return None
@@ -283,9 +289,9 @@ def queue_drying(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessage]
         qrow = db.execute(
             text(
                 "SELECT queued_jobs, running_jobs FROM queue_snapshots "
-                "WHERE queue_name = :q ORDER BY timestamp DESC LIMIT 1"
+                f"WHERE queue_name = :q{sysf} ORDER BY timestamp DESC LIMIT 1"
             ),
-            {"q": q},
+            {"q": q, **sysp},
         ).fetchone()
         if not qrow:
             continue
@@ -352,6 +358,7 @@ def repeated_crash(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessag
     Returns a message describing up to ``max_report`` distinct offending
     (owner, job_name) signatures.
     """
+    sysf, sysp = sql_system_filter(db)  # raw SQL bypasses ORM scoping
     rc = _rule_cfg(cfg, "repeated_crash")
     min_repeats = int(rc.get("min_repeats", 3))
     window_hours = float(rc.get("window_hours", 6.0))
@@ -379,12 +386,12 @@ def repeated_crash(db: Session, cfg: Any, now: datetime) -> Optional[SlackMessag
         text(
             "SELECT owner, job_name, outcome_class, exit_status, job_id, end_time "
             "FROM jobs "
-            "WHERE end_time >= :cut "
+            f"WHERE end_time >= :cut{sysf} "
             f"  AND outcome_class IN ({placeholders}) "
             "  AND job_name IS NOT NULL AND job_name != '' "
             "ORDER BY end_time DESC"
         ),
-        {"cut": cutoff},
+        {"cut": cutoff, **sysp},
     ).fetchall()
 
     if not rows:
@@ -496,6 +503,7 @@ def repeated_rerun_held(db: Session, cfg: Any, now: datetime) -> Optional[SlackM
                           per-cycle behavior, not a stuck requeue loop. Pass ``[]``
                           to count every failure class (incl. walltime_killed).
     """
+    sysf, sysp = sql_system_filter(db)  # raw SQL bypasses ORM scoping
     rc = _rule_cfg(cfg, "repeated_rerun_held")
     min_run_count = int(rc.get("min_run_count", 5))
     window_hours = float(rc.get("window_hours", 24.0))
@@ -518,7 +526,7 @@ def repeated_rerun_held(db: Session, cfg: Any, now: datetime) -> Optional[SlackM
     sql = (
         "SELECT job_id, owner, job_name, run_count, outcome_class, exit_status, end_time "
         "FROM jobs "
-        "WHERE run_count >= :minrc "
+        f"WHERE run_count >= :minrc{sysf} "
         "  AND end_time >= :cut "
         "  AND state IN ('FINISHED', 'COMPLETED') "
     )
@@ -539,7 +547,7 @@ def repeated_rerun_held(db: Session, cfg: Any, now: datetime) -> Optional[SlackM
         )
     sql += "ORDER BY run_count DESC, end_time DESC"
 
-    rows = db.execute(text(sql), {"minrc": min_run_count, "cut": cutoff}).fetchall()
+    rows = db.execute(text(sql), {"minrc": min_run_count, "cut": cutoff, **sysp}).fetchall()
     if not rows:
         return None
 

@@ -624,6 +624,18 @@ class DatabaseMigration:
         """
         system_value = system_value or getattr(self.config.pbs, 'system', None) or ''
         engine = self.db_manager.engine
+        if not system_value:
+            # Fail closed on a shared DB: stamping its existing supporting rows
+            # '' would hide them from every correctly scoped process.
+            with engine.connect() as conn:
+                tagged = [r[0] for r in conn.execute(text(
+                    "SELECT DISTINCT system FROM jobs WHERE system IS NOT NULL "
+                    "AND system <> '' LIMIT 5"))]
+            if tagged:
+                raise RuntimeError(
+                    f"v1.6 migration needs pbs.system (or PBS_MONITOR_SYSTEM): jobs "
+                    f"are tagged {tagged}, so existing supporting rows must be "
+                    f"attributed to the cluster that owns them")
         logger.info(f"Migrating to v1.6 – system on supporting tables (stamp={system_value!r})")
         if engine.dialect.name == 'postgresql':
             self._v1_6_postgres(system_value)
@@ -636,6 +648,14 @@ class DatabaseMigration:
         insp = inspect(engine)
         tables = set(insp.get_table_names())
         with engine.begin() as conn:
+            ver = conn.execute(text("SHOW server_version_num")).scalar()
+            if int(ver) < 110000:
+                # Before PG 11, ADD COLUMN ... DEFAULT rewrites every table
+                # under an exclusive lock.
+                raise RuntimeError(f"v1.6 migration requires PostgreSQL >= 11 (got {ver})")
+            # Fail fast instead of queueing behind live readers/writers while
+            # holding locks that would block them in turn.
+            conn.execute(text("SET LOCAL lock_timeout = '30s'"))
             for t in self.V1_6_SYSTEM_TABLES:
                 if t not in tables:
                     continue

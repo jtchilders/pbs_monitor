@@ -449,6 +449,9 @@ class JobRepository(BaseRepository):
                     "Add explicit support for new dialects rather than using a silent fallback."
                 )
 
+            from .system_scope import session_system
+            scope_system = session_system(session)
+
             # --- Inserts (dialect-native conflict-do-nothing) ---
             for raw_item in to_insert:
                 job_dict = self._normalize_reconciliation_item(raw_item)
@@ -486,6 +489,10 @@ class JobRepository(BaseRepository):
                 # A NULL-state row is a data quality defect; skip the record instead.
                 if not state_valid:
                     continue
+                if scope_system:
+                    # Core INSERT bypasses the flush-time stamp: attribute it
+                    # to the scoped cluster regardless of the input payload.
+                    col_values["system"] = scope_system
 
                 if dialect_name == "postgresql":
                     from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -541,6 +548,7 @@ class JobRepository(BaseRepository):
                     continue
 
                 update_vals["final_state_recorded"] = True
+                update_vals.pop("system", None)  # never re-attribute a job
 
                 # Conditional bulk UPDATE — only touches rows still in UNKNOWN_END
                 from sqlalchemy import update as sa_update
@@ -550,6 +558,9 @@ class JobRepository(BaseRepository):
                     .where(Job.__table__.c.state == JobState.UNKNOWN_END)
                     .values(**update_vals)
                 )
+                if scope_system:
+                    # Core statements bypass ORM loader criteria: scope explicitly.
+                    stmt = stmt.where(Job.__table__.c.system == scope_system)
                 result_proxy = session.execute(stmt)
                 actual_repaired += result_proxy.rowcount if result_proxy.rowcount > 0 else 0
 

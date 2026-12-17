@@ -42,6 +42,22 @@ SCOPED_MODELS = (
 UNATTRIBUTED = ""
 
 
+def session_system(session) -> Optional[str]:
+    """The cluster a session is scoped to, or None (unscoped)."""
+    return (getattr(session, "info", None) or {}).get("pbs_system")
+
+
+def sql_system_filter(session, column: str = "system", prefix: str = "AND"):
+    """``(" AND system = :pbs_system", {"pbs_system": ...})`` for raw SQL.
+
+    Returns ``("", {})`` for an unscoped (single-cluster) session.
+    """
+    system = session_system(session)
+    if not system:
+        return "", {}
+    return f" {prefix} {column} = :pbs_system", {"pbs_system": system}
+
+
 def install_system_scope(session_factory, system: Optional[str]) -> None:
     """Scope every session from ``session_factory`` to one cluster.
 
@@ -52,6 +68,10 @@ def install_system_scope(session_factory, system: Optional[str]) -> None:
     if getattr(session_factory, "_pbs_system_scope", None) == system:
         return  # idempotent
     session_factory._pbs_system_scope = system
+    # Raw SQL / Core statements bypass ORM criteria; they read the scope here.
+    info = dict(session_factory.kw.get("info") or {})
+    info["pbs_system"] = system
+    session_factory.kw["info"] = info
 
     criteria = [with_loader_criteria(m, m.system == system, include_aliases=True)
                 for m in SCOPED_MODELS]

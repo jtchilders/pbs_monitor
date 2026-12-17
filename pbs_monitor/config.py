@@ -208,6 +208,11 @@ class Config:
       
       # Load configuration from file
       self._load_config()
+      # Cluster identity for the shared multi-cluster DB: the environment wins so
+      # a deployment selects its cluster uniformly for writers, web and alerts.
+      _env_system = os.environ.get("PBS_MONITOR_SYSTEM")
+      if _env_system:
+         self.pbs.system = _env_system
    
    def _get_default_config_path(self) -> str:
       """Get default configuration file path"""
