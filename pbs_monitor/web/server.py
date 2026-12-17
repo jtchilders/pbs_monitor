@@ -9,7 +9,7 @@ Reads from the same SQLite database the PBS Monitor daemon writes to.
 from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from sqlalchemy import create_engine, event, func, or_, and_, text
 from sqlalchemy.orm import sessionmaker, Session, defer, with_loader_criteria
 from datetime import datetime, timezone, timedelta
@@ -29,6 +29,7 @@ from pbs_monitor.database.models import (
     Job, JobState, Node, NodeSnapshot, SystemSnapshot,
     DataCollectionLog, Reservation, ReservationUtilization,
 )
+from pbs_monitor.web.base_path import parse_base_path, parse_systems, render_page_html
 from pbs_monitor.web.agent_api import AgentRequestLogMiddleware, build_agent_router
 
 # State character → human-readable label
@@ -278,6 +279,17 @@ def create_app(config=None) -> FastAPI:
     _sys_and = " AND system = :sys" if _system_scope else ""
 
     app = FastAPI(title="PBS Monitor Dashboard")
+
+    # Multi-system front door (see web/base_path.py).  Invalid values raise.
+    _base_path = parse_base_path(os.environ.get("PBS_MONITOR_BASE_PATH"))
+    _systems = parse_systems(os.environ.get("PBS_MONITOR_SYSTEMS"))
+    _page_cache: dict[str, str] = {}
+
+    def _page(name: str) -> HTMLResponse:
+        if name not in _page_cache:
+            _page_cache[name] = render_page_html(
+                (STATIC_DIR / name).read_text(), _base_path, _systems, _system_scope)
+        return HTMLResponse(_page_cache[name], headers={"Cache-Control": "no-cache"})
 
     app.add_middleware(
         CORSMiddleware,
@@ -727,15 +739,15 @@ def create_app(config=None) -> FastAPI:
 
     @app.get("/page/user/{username}")
     async def serve_user_page(username: str):
-        return FileResponse(STATIC_DIR / "user.html")
+        return _page("user.html")
 
     @app.get("/page/project/{project}")
     async def serve_project_page(project: str):
-        return FileResponse(STATIC_DIR / "project.html")
+        return _page("project.html")
 
     @app.get("/page/reservation/{reservation_id}")
     async def serve_reservation_page(reservation_id: str):
-        return FileResponse(STATIC_DIR / "reservation.html")
+        return _page("reservation.html")
 
     # ---- user/project API endpoints ----
 
@@ -2328,15 +2340,15 @@ def create_app(config=None) -> FastAPI:
     # Serve index.html at root, everything else from /static
     @app.get("/")
     async def serve_index():
-        return FileResponse(STATIC_DIR / "index.html")
+        return _page("index.html")
 
     @app.get("/analytics")
     async def serve_analytics():
-        return FileResponse(STATIC_DIR / "analytics.html")
+        return _page("analytics.html")
 
     @app.get("/leaderboard")
     async def serve_leaderboard():
-        return FileResponse(STATIC_DIR / "leaderboard.html")
+        return _page("leaderboard.html")
 
     @app.get("/api/leaderboard")
     async def api_leaderboard(

@@ -28,6 +28,7 @@
         <!-- ─── Header ─────────────────────────────────────────────── -->
         <header class="header-bar">
             <div class="header-left">
+                <span id="pbs-system-switcher"></span>
                 <h1 :title="serverHost ? 'Served from: ' + serverHost : ''">{{ systemName }}</h1>
                 <div class="freshness-indicator" :class="freshnessClass"
                      :title="connected ? 'Age of the most recent data snapshot' : connectionStatus">

@@ -1173,3 +1173,15 @@ canvas {
 }
 .block-icon-never { color: #ef4444; }
 .block-icon-misc  { color: #f59e0b; }
+
+/* Multi-system switcher (rendered server-side when PBS_MONITOR_SYSTEMS lists >1 system) */
+.system-switcher {
+    background: #16213e;
+    color: inherit;
+    border: 1px solid rgba(148, 163, 184, 0.4);
+    border-radius: 6px;
+    padding: 0.2rem 0.4rem;
+    font-size: 0.85rem;
+    margin-right: 0.5rem;
+    cursor: pointer;
+}

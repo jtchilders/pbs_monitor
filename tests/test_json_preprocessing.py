@@ -1,3 +1,4 @@
+import json
 """
 Test JSON preprocessing functionality for PBS command output
 """
@@ -60,8 +61,10 @@ def test_json_preprocessing_no_changes_needed():
    # Test the preprocessing
    processed_json = pbs_cmd._preprocess_json(valid_json)
    
-   # Should be unchanged
-   assert processed_json == valid_json
+   # Control characters (incl. newlines) are deliberately replaced with spaces
+   # (qstat emits literal newlines inside strings); valid JSON must parse to the
+   # same value.
+   assert json.loads(processed_json) == json.loads(valid_json)
 
 
 def test_json_parsing_with_preprocessing():
